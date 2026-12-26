@@ -31,6 +31,7 @@ Incorporates upstream 1edcfb4 (release 4.16.1) into fork baseline fb166ec. Upstr
 - Unusable post pages raise PostMetadataException; a 404 stays QueryReturnedNotFoundException.
 - A profile page is only accepted if its pk matches the known profile ID, now for metadata as well as posts.
 - The first posts embedded in a profile page serve one iteration. Later get_posts() calls load a fresh page.
-- Metadata from the public page is completed with the GraphQL profile query once the context is logged in.
+- Iterating posts anonymously leaves metadata from a logged-in query, such as followed_by_viewer, untouched.
+- Once the context is logged in, fields missing from public metadata are fetched with the GraphQL profile query. Relationship fields are not missing: they default to False on a profile created while logged out.
 
 As upstream, external_url, is_business_account and business_category_name now raise LoginRequiredException when not logged in.

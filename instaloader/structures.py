@@ -1181,17 +1181,13 @@ class Profile:
             json_node['iphone_struct'] = self._iphone_struct_
         return json_node
 
-    def _load_public_page(self) -> Dict[str, Any]:
-        """Load the profile's page as a logged-out visitor and return the user data that it embeds."""
+    def _load_public_page(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Load the profile's page as a logged-out visitor, see :meth:`_from_page`, and check its identity."""
         node, page_user = self._from_page(self._context, self.username)
         # The username may have been reassigned since the profile was loaded.
         if str(node["id"]) != str(self._node.get("id") or self._node.get("pk")):
             raise BadResponseException(f"The page for {self.username} did not match the expected profile ID.")
-        if not self._has_full_metadata:
-            self._node = node
-            self._from_public_page = True
-            self._has_full_metadata = True
-        return page_user
+        return node, page_user
 
     def _obtain_metadata(self):
         try:
@@ -1200,7 +1196,9 @@ class Profile:
                 if not self._context.is_logged_in:
                     # Instagram refuses the GraphQL profile query and web_profile_info when
                     # not logged in, so take the profile from its page.
-                    self._page_user = self._load_public_page()
+                    self._node, self._page_user = self._load_public_page()
+                    self._from_public_page = True
+                    self._has_full_metadata = True
                     return
                 user_id = self._node.get('id') or self._node.get('pk')
                 variables = {
@@ -1215,7 +1213,7 @@ class Profile:
                 data = self._context.doc_id_graphql_query('27937681195819736', variables, web_api=True)
                 if data is None:
                     raise QueryReturnedNotFoundException('GraphQL query returned None')
-                user_data = data.get('data', {}).get('user')
+                user_data = (data.get('data') or {}).get('user')
                 if user_data is None:
                     raise ProfileNotExistsException('Profile {} does not exist.'.format(self.username))
                 self._node = self._normalize_profile_data(user_data)
@@ -1508,8 +1506,9 @@ class Profile:
             # As the logged-out web app, take the first posts from the profile page, and query further ones
             # (PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery_connection) by the page's "id" of the
             # profile, which is not its user ID.
-            # Use the loaded page once, so that a later iteration starts from a fresh timeline.
-            user = self._page_user or self._load_public_page()
+            # Use the loaded page once, so that a later iteration starts from a fresh timeline. Leave _node as is,
+            # since it may hold the viewer's relationship to the profile from a logged-in query.
+            user = self._page_user or self._load_public_page()[1]
             self._page_user = None
             # The page shows no posts of a private profile, rather than an error.
             if user.get("is_private"):

@@ -4,7 +4,7 @@ from contextlib import closing
 from unittest.mock import patch
 
 from instaloader import (BadResponseException, ConnectionException, InstaloaderContext, LoginRequiredException,
-                        Post, Profile, QueryReturnedNotFoundException)
+                        Post, Profile, ProfileNotExistsException, QueryReturnedNotFoundException)
 
 
 def timeline(*codes, cursor=None):
@@ -133,6 +133,55 @@ class PublicTimelineTests(unittest.TestCase):
                 profile._obtain_metadata()
                 query.assert_called_once()
                 self.assertTrue(query.call_args.kwargs['web_api'])
+
+    def test_anonymous_iteration_keeps_logged_in_relationship(self):
+        with closing(InstaloaderContext(sleep=False, quiet=True)) as context:
+            context.username = 'viewer'
+            profile = Profile(context, {'username': 'example', 'id': '1', 'is_private': True,
+                                        'followed_by_viewer': True})
+            with self.pages(context, {'example/': profile_page(timeline(), is_private=True)}):
+                with context.anonymous_copy(), self.assertRaises(LoginRequiredException):
+                    profile.get_posts()
+            self.assertTrue(profile.followed_by_viewer)
+
+    def test_public_metadata_of_known_profile_is_completed_after_login(self):
+        user = {'pk': '1', 'username': 'example', 'external_url': 'https://example.com/'}
+        with closing(InstaloaderContext(sleep=False, quiet=True)) as context:
+            profile = Profile(context, {'username': 'example', 'id': '1'})
+            with self.pages(context, {'example/': profile_page(timeline(), follower_count=5)}):
+                self.assertEqual(profile.followers, 5)
+            context.username = 'viewer'
+            with patch.object(context, 'doc_id_graphql_query', return_value={'data': {'user': user}}):
+                self.assertEqual(profile.external_url, 'https://example.com/')
+
+
+class LoggedInQueryTests(unittest.TestCase):
+    def test_post_query_uses_web_api_and_reports_unavailable_posts(self):
+        with closing(InstaloaderContext(sleep=False, quiet=True)) as context:
+            context.username = 'viewer'
+            response = {'data': {'xdt_api__v1__media__shortcode__web_info': {'items': []}}}
+            with patch.object(context, 'doc_id_graphql_query', return_value=response) as query:
+                with self.assertRaises(QueryReturnedNotFoundException):
+                    Post.from_shortcode(context, 'gone')
+                self.assertTrue(query.call_args.kwargs['web_api'])
+
+    def test_null_profile_response_is_recoverable(self):
+        with closing(InstaloaderContext(sleep=False, quiet=True)) as context:
+            context.username = 'viewer'
+            with patch.object(context, 'doc_id_graphql_query', return_value={'data': None}):
+                with self.assertRaises(ProfileNotExistsException):
+                    _ = Profile(context, {'username': 'example', 'id': '1'}).followers
+
+    def test_own_profile_resolves_session_user(self):
+        with closing(InstaloaderContext(sleep=False, quiet=True)) as context:
+            context.username = 'viewer'
+            with self.assertRaises(LoginRequiredException):
+                Profile.own_profile(context)
+            context.update_cookies({'ds_user_id': '42'})
+            response = {'data': {'user': {'pk': '42', 'username': 'viewer'}}}
+            with patch.object(context, 'doc_id_graphql_query', return_value=response) as query:
+                self.assertEqual(Profile.own_profile(context).userid, 42)
+                self.assertEqual(query.call_args.args[1]['id'], '42')
 
 
 class LoginCheckTests(unittest.TestCase):
