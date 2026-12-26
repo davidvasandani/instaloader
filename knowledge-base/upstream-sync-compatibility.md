@@ -22,3 +22,15 @@ The new HTML profile/CSRF request path must retain configured retry limits, unli
 Run `python -m unittest discover -s test -p 'test_*.py'`, `pylint instaloader`, `mypy -m instaloader`, and Sphinx with `-W -n`, using locked dependencies. The sync raises the upstream Python minimum to 3.10; CI tests 3.10–3.15, builds docs, and builds the Windows executable. Live Instagram integration tests live upstream in instaloader/instaloader-tests and require separate account/network validation.
 
 Gate the documentation deployment step to github.repository == 'instaloader/instaloader'; otherwise a fork master push attempts deployment to upstream Pages. Keep fork documentation builds active. Open and merge via Vibe Kanban, using merge strategy after successful checks on the actual PR head.
+
+## 4.16.1 sync
+
+Incorporates upstream 1edcfb4 (release 4.16.1) into fork baseline fb166ec. Upstream moved anonymous post and profile metadata from GraphQL and web_profile_info to the data embedded in the public pages, and sends logged-in queries to api/graphql. Its transport replaces the fork's; these fork behaviors are kept on top of it:
+
+- A post withheld from logged-out visitors raises PostLoginRequiredException. It is a LoginRequiredException for direct callers, but also a PostMetadataException, so one gated post is skipped and reported rather than ending a public timeline. A redirect to the login page still stops iteration.
+- Unusable post pages raise PostMetadataException; a 404 stays QueryReturnedNotFoundException.
+- A profile page is only accepted if its pk matches the known profile ID, now for metadata as well as posts.
+- The first posts embedded in a profile page serve one iteration. Later get_posts() calls load a fresh page.
+- Metadata from the public page is completed with the GraphQL profile query once the context is logged in.
+
+As upstream, external_url, is_business_account and business_category_name now raise LoginRequiredException when not logged in.

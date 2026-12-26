@@ -58,7 +58,7 @@ class PostComment:
         media: Dict[str, Any],
         answers: Iterator["PostCommentAnswer"],
         post: "Post",
-    ):
+    ) -> "PostComment":
         return cls(
             context=context,
             node={
@@ -202,7 +202,8 @@ class Post:
             self._iphone_struct_ = node['iphone_struct']
 
     @classmethod
-    def from_shortcode(cls, context: InstaloaderContext, shortcode: str, owner_profile: Optional['Profile'] = None):
+    def from_shortcode(cls, context: InstaloaderContext, shortcode: str,
+                       owner_profile: Optional['Profile'] = None) -> "Post":
         """Create a post object from a given shortcode"""
         # pylint:disable=protected-access
         post = cls(context, {'shortcode': shortcode})
@@ -216,12 +217,12 @@ class Post:
         return post
 
     @classmethod
-    def from_mediaid(cls, context: InstaloaderContext, mediaid: int):
+    def from_mediaid(cls, context: InstaloaderContext, mediaid: int) -> "Post":
         """Create a post object from a given mediaid"""
         return cls.from_shortcode(context, Post.mediaid_to_shortcode(mediaid))
 
     @classmethod
-    def from_iphone_struct(cls, context: InstaloaderContext, media: Dict[str, Any]):
+    def from_iphone_struct(cls, context: InstaloaderContext, media: Dict[str, Any]) -> "Post":
         """Create a post from a given iphone_struct.
 
         .. versionadded:: 4.9"""
@@ -435,25 +436,54 @@ class Post:
     def __hash__(self) -> int:
         return hash(self.shortcode)
 
+    def _query_media(self) -> Dict[str, Any]:
+        """Query the post's media item as the logged-in web app does."""
+        resp = self._context.doc_id_graphql_query(
+            "27128499623469141",
+            {
+                "shortcode": self.shortcode,
+                "__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider": False,
+            },
+            web_api=True,
+        )
+        web_info = (resp.get("data") or {}).get("xdt_api__v1__media__shortcode__web_info") or {}
+        items = web_info.get("items")
+        if items == [] and not resp.get("errors"):
+            raise QueryReturnedNotFoundException(f"Post {self.shortcode} is unavailable.")
+        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+            raise PostMetadataException("Fetching Post metadata failed.")
+        return items[0]
+
+    def _media_from_page(self) -> Dict[str, Any]:
+        """Load the media item that the post's public web page embeds.
+
+        Instagram rate-limits/rejects anonymous api/graphql queries for
+        xdt_api__v1__media__shortcode__web_info (error 1675004)."""
+        page = self._context.get_page_data(f"p/{self.shortcode}/")
+        polaris_media = next(
+            (data["xig_polaris_media"] for data in page if data.get("xig_polaris_media")),
+            None,
+        )
+        if not isinstance(polaris_media, dict) or "if_not_gated_logged_out" not in polaris_media:
+            raise PostMetadataException("Fetching Post metadata failed.")
+        media = polaris_media["if_not_gated_logged_out"]
+        if not media:
+            raise PostLoginRequiredException(f"Login required to access post {self.shortcode}.")
+        if not isinstance(media, dict):
+            raise PostMetadataException(f"Malformed metadata for post {self.shortcode}.")
+        if isinstance(media.get("user"), dict):
+            # Do not carry the owner's timeline along with each post.
+            media = dict(
+                media,
+                user={k: v for k, v in media["user"].items() if k != "polaris_ordered_timeline_connection"},
+            )
+        return media
+
     def _obtain_metadata(self):
         if not self._full_metadata_dict:
-            resp = self._context.doc_id_graphql_query(
-                "27128499623469141",
-                {
-                    "shortcode": self.shortcode,
-                    "__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider": False,
-                },
-                # As the logged-out web app does.
-                **({"web_api": True} if not self._context.is_logged_in else {}),
-            )
-            web_info = (resp.get("data") or {}).get("xdt_api__v1__media__shortcode__web_info") or {}
-            items = web_info.get("items")
-            if items == [] and not resp.get("errors"):
-                raise QueryReturnedNotFoundException(f"Post {self.shortcode} is unavailable.")
-            if not isinstance(items, list) or not items or not isinstance(items[0], dict):
-                raise PostMetadataException("Fetching Post metadata failed.")
+            media = self._query_media() if self._context.is_logged_in else self._media_from_page()
             try:
-                self._full_metadata_dict = Post._normalize_post_data(items[0], self._context)
+                self._full_metadata_dict = Post._normalize_post_data(media, self._context)
             except (AttributeError, IndexError, KeyError, TypeError) as err:
                 raise PostMetadataException(f"Malformed metadata for post {self.shortcode}.") from err
             if self.shortcode != self._full_metadata_dict['shortcode']:
@@ -1019,17 +1049,19 @@ class Profile:
         assert "id" in node or "pk" in node
         self._context = context
         self._has_public_story: Optional[bool] = None
-        self._public_profile_page: Optional[List[Dict[str, Any]]] = None
+        # Whether the metadata is only what a logged-out visitor sees
         self._from_public_page = False
         self._node = node
         self._has_full_metadata = False
+        # The profile's data embedded in its page, including its first posts, if loaded from there when not logged in
+        self._page_user: Optional[Dict[str, Any]] = None
         self._iphone_struct_ = None
         if 'iphone_struct' in node:
             # if loaded from JSON with load_structure_from_file()
             self._iphone_struct_ = node['iphone_struct']
 
     @classmethod
-    def from_username(cls, context: InstaloaderContext, username: str):
+    def from_username(cls, context: InstaloaderContext, username: str) -> "Profile":
         """Create a Profile instance from a given username, raise exception if it does not exist.
 
         See also :meth:`Instaloader.check_profile_id`.
@@ -1038,6 +1070,19 @@ class Profile:
         :param username: Username
         :raises: :class:`ProfileNotExistsException`
         """
+        node, page_user = cls._from_page(context, username)
+        profile = cls(context, node)
+        if not context.is_logged_in:
+            # The page has all that a logged-out visitor sees, including the first posts for get_posts().
+            # pylint:disable=protected-access
+            profile._page_user = page_user
+            profile._from_public_page = True
+            profile._has_full_metadata = True
+        return profile
+
+    @staticmethod
+    def _from_page(context: InstaloaderContext, username: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Return the node of a profile and the user data that its page embeds."""
         # Resolve the profile through its public web page, which Instagram renders with the
         # profile embedded. The web_profile_info endpoint previously used here is refused
         # with HTTP 400 for some professional profiles, and with HTTP 401 or 429 for some
@@ -1053,23 +1098,18 @@ class Profile:
             user.update(data.get("xig_user_by_username") or {})
         if not user.get("pk"):
             raise ProfileNotExistsException("Profile {} does not exist.".format(username))
-        user.pop("polaris_ordered_timeline_connection", None)
         # The page's "id" is not the user ID, which is "pk".
         node = dict(user, id=user["pk"])
+        node.pop("polaris_ordered_timeline_connection", None)
         if context.is_logged_in:
             # The page shows the profile as a logged-out visitor sees it. Leave the missing
             # fields, notably the viewer's relationship to the profile, such as
             # followed_by_viewer, to the GraphQL profile query in _obtain_metadata().
-            return cls(context, node)
-        profile = cls(context, cls._normalize_profile_data(node))
-        # Retain the first posts page for the next public timeline iteration.
-        # pylint:disable=protected-access
-        profile._public_profile_page = page
-        profile._from_public_page = True
-        return profile
+            return node, user
+        return Profile._normalize_profile_data(node), user
 
     @classmethod
-    def from_id(cls, context: InstaloaderContext, profile_id: int):
+    def from_id(cls, context: InstaloaderContext, profile_id: int) -> "Profile":
         """Create a Profile instance from a given userid. If possible, use :meth:`Profile.from_username`
         or constructor directly rather than this method, since it requires more requests.
 
@@ -1106,7 +1146,7 @@ class Profile:
         return profile
 
     @classmethod
-    def from_iphone_struct(cls, context: InstaloaderContext, media: Dict[str, Any]):
+    def from_iphone_struct(cls, context: InstaloaderContext, media: Dict[str, Any]) -> "Profile":
         """Create a profile from a given iphone_struct.
 
         .. versionadded:: 4.9"""
@@ -1120,15 +1160,15 @@ class Profile:
         })
 
     @classmethod
-    def own_profile(cls, context: InstaloaderContext):
+    def own_profile(cls, context: InstaloaderContext) -> "Profile":
         """Return own profile if logged-in.
 
         :param context: :attr:`Instaloader.context`
 
         .. versionadded:: 4.5.2"""
-        if not context.is_logged_in:
+        if not context.is_logged_in or context.user_id is None:
             raise LoginRequiredException("Login required to access own profile.")
-        return cls(context, context.graphql_query("d6f4427fbe92d846298cf93df0b937d3", {})["data"]["user"])
+        return cls.from_id(context, int(context.user_id))
 
     def _asdict(self):
         json_node = self._node.copy()
@@ -1141,26 +1181,26 @@ class Profile:
             json_node['iphone_struct'] = self._iphone_struct_
         return json_node
 
+    def _load_public_page(self) -> Dict[str, Any]:
+        """Load the profile's page as a logged-out visitor and return the user data that it embeds."""
+        node, page_user = self._from_page(self._context, self.username)
+        # The username may have been reassigned since the profile was loaded.
+        if str(node["id"]) != str(self._node.get("id") or self._node.get("pk")):
+            raise BadResponseException(f"The page for {self.username} did not match the expected profile ID.")
+        if not self._has_full_metadata:
+            self._node = node
+            self._from_public_page = True
+            self._has_full_metadata = True
+        return page_user
+
     def _obtain_metadata(self):
         try:
-            if not self._has_full_metadata:
+            # Metadata from the public page lacks what only a logged-in user sees.
+            if not self._has_full_metadata or (self._from_public_page and self._context.is_logged_in):
                 if not self._context.is_logged_in:
-                    # Anonymous access: the web_profile_info endpoint returns the full
-                    # node in the legacy format and still works, unlike the GraphQL
-                    # profile query.
-                    try:
-                        data = self._context.get_json(
-                            "api/v1/users/web_profile_info/",
-                            params={"username": self.username},
-                        ).get('data')
-                    except QueryReturnedNotFoundException as err:
-                        raise ProfileNotExistsException(
-                            'Profile {} does not exist.'.format(self.username)) from err
-                    user_data = data.get('user') if data else None
-                    if user_data is None:
-                        raise ProfileNotExistsException('Profile {} does not exist.'.format(self.username))
-                    self._node = user_data
-                    self._has_full_metadata = True
+                    # Instagram refuses the GraphQL profile query and web_profile_info when
+                    # not logged in, so take the profile from its page.
+                    self._page_user = self._load_public_page()
                     return
                 user_id = self._node.get('id') or self._node.get('pk')
                 variables = {
@@ -1172,13 +1212,14 @@ class Profile:
                     "__relay_internal__pv__PolarisWebSchoolsEnabledrelayprovider": False,
                     "enable_integrity_filters": True,
                 }
-                data = self._context.doc_id_graphql_query('27937681195819736', variables)
+                data = self._context.doc_id_graphql_query('27937681195819736', variables, web_api=True)
                 if data is None:
                     raise QueryReturnedNotFoundException('GraphQL query returned None')
                 user_data = data.get('data', {}).get('user')
                 if user_data is None:
                     raise ProfileNotExistsException('Profile {} does not exist.'.format(self.username))
                 self._node = self._normalize_profile_data(user_data)
+                self._from_public_page = False
                 self._has_full_metadata = True
         except (QueryReturnedNotFoundException, KeyError) as err:
             top_search_results = TopSearchResults(self._context, self.username)
@@ -1313,16 +1354,27 @@ class Profile:
 
     @property
     def external_url(self) -> Optional[str]:
+        """:raises LoginRequiredException: When not logged in."""
+        if not self._context.is_logged_in:
+            raise LoginRequiredException("Login required to access the external URL of a profile.")
         return self._metadata('external_url')
 
     @property
     def is_business_account(self) -> bool:
-        """.. versionadded:: 4.4"""
+        """.. versionadded:: 4.4
+
+        :raises LoginRequiredException: When not logged in."""
+        if not self._context.is_logged_in:
+            raise LoginRequiredException("Login required to access whether a profile is a business account.")
         return self._metadata('is_business_account')
 
     @property
     def business_category_name(self) -> str:
-        """.. versionadded:: 4.4"""
+        """.. versionadded:: 4.4
+
+        :raises LoginRequiredException: When not logged in."""
+        if not self._context.is_logged_in:
+            raise LoginRequiredException("Login required to access the business category of a profile.")
         return self._metadata('business_category_name')
 
     @property
@@ -1456,20 +1508,13 @@ class Profile:
             # As the logged-out web app, take the first posts from the profile page, and query further ones
             # (PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery_connection) by the page's "id" of the
             # profile, which is not its user ID.
-            page = self._public_profile_page
-            self._public_profile_page = None
-            if page is None:
-                page = self._context.get_page_data(f"{self.username}/")
-                page_ids = {(entry.get("xig_user_by_username") or {}).get("pk") for entry in page}
-                if {str(pk) for pk in page_ids if pk is not None} != {str(self.userid)}:
-                    raise BadResponseException(f"The page for {self.username} did not match the expected profile ID.")
+            # Use the loaded page once, so that a later iteration starts from a fresh timeline.
+            user = self._page_user or self._load_public_page()
+            self._page_user = None
             # The page shows no posts of a private profile, rather than an error.
-            if any((data.get("xig_user_by_username") or {}).get("is_private") for data in page):
+            if user.get("is_private"):
                 raise LoginRequiredException(f"Login required to access the posts of private profile {self.username}.")
-            user = next((data["xig_user_by_username"] for data in page
-                         if "polaris_ordered_timeline_connection" in (data.get("xig_user_by_username") or {})),
-                        None)
-            if user is None:
+            if "polaris_ordered_timeline_connection" not in user:
                 raise BadResponseException(f"The page of profile {self.username} did not contain its posts.")
             def wrap_post(node):
                 if not isinstance(node, dict) or not isinstance(node.get("code"), str) or not node["code"]:
@@ -1753,7 +1798,7 @@ class StoryItem:
         return hash(self.mediaid)
 
     @classmethod
-    def from_mediaid(cls, context: InstaloaderContext, mediaid: int):
+    def from_mediaid(cls, context: InstaloaderContext, mediaid: int) -> "StoryItem":
         """Create a StoryItem object from a given mediaid.
 
         .. versionadded:: 4.9
@@ -2177,7 +2222,7 @@ class Hashtag:
         self._has_full_metadata = False
 
     @classmethod
-    def from_name(cls, context: InstaloaderContext, name: str):
+    def from_name(cls, context: InstaloaderContext, name: str) -> "Hashtag":
         """
         Create a Hashtag instance from a given hashtag name, without preceding '#'. Raises an Exception if there is no
         hashtag with the given name.
