@@ -53,6 +53,10 @@ class PostMetadataException(BadResponseException):
     """A single post returned unusable metadata."""
 
 
+class PostLoginRequiredException(LoginRequiredException, PostMetadataException):
+    """A single post is withheld from logged-out visitors, e.g. within an otherwise public timeline."""
+
+
 class BadCredentialsException(LoginException):
     pass
 
